@@ -35,29 +35,77 @@ internal partial class RenderWindow
     // window has drawn - nothing sits behind a flip in the GPU queue).
     private bool _canvasWillPresent;
 
+    // Pass A scheduling: RunLoop sets this each tick to "at least one window
+    // is due to present". When false the owner skips the canvas render (the
+    // expensive part) and every monitor blits the previous canvas content -
+    // an fps cap above the display rate no longer burns GPU on frames
+    // nobody will show. Defaults true so non-loop callers (shader test)
+    // always render.
+    internal static bool PassADue = true;
+
+    // Shared present-gating check: due when gating is off or the next
+    // per-monitor due time has arrived.
+    internal bool PresentDue(float time) => !PresentGating || time >= _nextPresentDue;
+
     private void CanvasDraw(float time)
     {
         int w = ClientSize.Width, h = ClientSize.Height;
         _canvasWillPresent = false;
         if (w <= 0 || h <= 0) return;
 
-        if (IsCanvasOwner && _device != null)
+        if (IsCanvasOwner && _device != null && PassADue)
         {
-            // Pass A: once per loop tick, so a slower monitor always blits
-            // a fresh canvas.
-            CanvasBlit.BeginFrame();
-            _device.SetFramebuffer(_fb);
-            _device.Viewport = new Rectangle(0, 0, _rtW, _rtH);
-            UpdateShaderUniforms(time, _rtW, _rtH);
-            _device.SetShader(_mainShader);
-            _device.SetUniformBuffer(0u, _uniform);
-            BindUserTextures();
-            _device.SetDepthStencilState(_depthDisabled);
-            _device.SetPrimitiveType(PrimitiveType.TriangleList);
-            _device.SetInputLayout(_mainLayout);
-            _device.SetVertexBuffer(0u, _quadVb, 8u);
-            _device.SetIndexBuffer(_indexBuffer, IndexType.UInt);
-            _device.DrawIndexed(6u);
+            if (SliceActive && CanvasBlit.SlicesReady)
+            {
+                // Pass A, per-monitor slices: render each monitor's window of
+                // the covered master frame into its own RT at that monitor's
+                // own resolution (res_mult scales the largest monitor,
+                // smaller ones render at up to native). Shadertoy state
+                // (iFrame/iTimeDelta) advances once per tick; iResolution
+                // (slot 0) is per-slice: the full master frame at the slice's
+                // density, with the quad's uv window selecting the monitor's
+                // crop - content stays continuous across monitors.
+                UpdateShaderUniforms(time, _master.Width, _master.Height);
+                _device.SetShader(_mainSliceShader);
+                _device.SetUniformBuffer(0u, _uniform);
+                BindUserTextures();
+                _device.SetDepthStencilState(_depthDisabled);
+                _device.SetPrimitiveType(PrimitiveType.TriangleList);
+                _device.SetInputLayout(_sliceLayout);
+                _device.SetIndexBuffer(_indexBuffer, IndexType.UInt);
+                foreach (RenderWindow win in RenderWindow.SliceGroup)
+                {
+                    CanvasBlit.SliceResources s = CanvasBlit.SliceOf(win);
+                    if (s == null) continue; // SliceEmpty - blit clears black
+                    Size ss = win.SliceSize; // local: CS1690 on member access
+                    _device.SetFramebuffer(s.Fb);
+                    _device.Viewport = new Rectangle(0, 0, ss.Width, ss.Height);
+                    _device.UpdateBuffer(_uniform, 0, new Vector4(
+                        _master.Width * win.SliceMult, _master.Height * win.SliceMult, 1f, time));
+                    _device.SetVertexBuffer(0u, s.QuadVb, 16u);
+                    _device.DrawIndexed(6u);
+                    CanvasBlit.MarkSliceDirty(win);
+                }
+            }
+            else
+            {
+                // Pass A: once per tick WITH at least one window due (RunLoop
+                // computes PassADue from the per-monitor gating) - the canvas
+                // keeps its last content on skipped ticks.
+                _device.SetFramebuffer(_fb);
+                _device.Viewport = new Rectangle(0, 0, _rtW, _rtH);
+                UpdateShaderUniforms(time, _rtW, _rtH);
+                _device.SetShader(_mainShader);
+                _device.SetUniformBuffer(0u, _uniform);
+                BindUserTextures();
+                _device.SetDepthStencilState(_depthDisabled);
+                _device.SetPrimitiveType(PrimitiveType.TriangleList);
+                _device.SetInputLayout(_mainLayout);
+                _device.SetVertexBuffer(0u, _quadVb, 8u);
+                _device.SetIndexBuffer(_indexBuffer, IndexType.UInt);
+                _device.DrawIndexed(6u);
+                CanvasBlit.MarkCanvasDirty();
+            }
         }
 
         // Pass B gating: draw/present only when this monitor is due by its
@@ -77,8 +125,11 @@ internal partial class RenderWindow
             _device.SetFramebuffer(null);
             _device.Viewport = new Rectangle(0, 0, w, h);
             _device.SetShader(_blitShader);
-            _device.SetTexture(0u, _rt, _sampler);
-            _device.SetTexture(1u, _rt, _pointSampler);
+            // Slice mode samples this window's own slice RT (fullscreen);
+            // legacy samples the shared canvas through the slice uv quad.
+            Texture sliceTex = (SliceActive ? CanvasBlit.SlicePieTex(this) : null) ?? _rt;
+            _device.SetTexture(0u, sliceTex, _sampler);
+            _device.SetTexture(1u, sliceTex, _pointSampler);
             _device.SetDepthStencilState(_depthDisabled);
             _device.SetPrimitiveType(PrimitiveType.TriangleList);
             _device.SetInputLayout(_blitLayout);
@@ -95,7 +146,7 @@ internal partial class RenderWindow
             EnsureLaneTarget();
             if (_laneSwap != null)
             {
-                CanvasBlit.LaneCopy();
+                CanvasBlit.LaneCopy(this);
                 return;
             }
             UseLane = false; // lane init failed - fall through to the raw path
@@ -295,7 +346,9 @@ internal partial class RenderWindow
         if (!_isRawWindow) return;
 
         int w = ClientSize.Width, h = ClientSize.Height;
-        if (_rawVb != null && _rawBuiltW == w && _rawBuiltH == h) return;
+        // Slice mode blits a static fullscreen quad - client size is
+        // irrelevant to the VB.
+        if (_rawVb != null && (SliceActive || (_rawBuiltW == w && _rawBuiltH == h))) return;
 
         if (_rawSwap == null)
         {
@@ -324,21 +377,23 @@ internal partial class RenderWindow
         }
 
         _rawVb?.Dispose();
-        _rawVb = CanvasBlit.CreateVb(ComputeCanvasVerts());
+        _rawVb = CanvasBlit.CreateVb(SliceActive ? FullscreenQuad : ComputeCanvasVerts());
         _rawBuiltW = w;
         _rawBuiltH = h;
     }
 
-    // EnsureRawTarget equivalent on the lane device (device2); the shared
-    // canvas texture is created once by CanvasBlit.EnsureLaneDevice.
+    // EnsureRawTarget equivalent on this window's own lane device; the
+    // shared canvas texture is created once by CanvasBlit.EnsureLaneShared,
+    // the per-window device by CanvasBlit.CreateLaneContext.
     private void EnsureLaneTarget()
     {
         int w = ClientSize.Width, h = ClientSize.Height;
-        if (_laneVb != null && _laneSwap != null && _laneBuiltW == w && _laneBuiltH == h) return;
+        if (_laneVb != null && _laneSwap != null &&
+            (SliceActive || (_laneBuiltW == w && _laneBuiltH == h))) return;
 
         if (_laneSwap == null)
         {
-            if (!CanvasBlit.EnsureLaneDevice(this))
+            if (!CanvasBlit.EnsureLaneShared(this))
             {
                 // Lane init failed: disable lane AND present thread - two
                 // threads presenting one device's swapchains AVs (9/10
@@ -348,15 +403,24 @@ internal partial class RenderWindow
                 ShutdownPresentThread(200);
                 return;
             }
+            _lane = CanvasBlit.CreateLaneContext(this);
+            if (_lane == null)
+            {
+                // Per-window lane device failed - same fallback as above.
+                UseLane = false;
+                UsePresentThread = false;
+                ShutdownPresentThread(200);
+                return;
+            }
             var newLaneSwap = CanvasBlit.CreateSwapchain(Handle, w, h,
                 out _laneWaitable, Program.Cfg.SwapBuffers, Program.Cfg.MaxLatency,
-                CanvasBlit.LaneDev);
-            Log.W($"Lane swapchain created (device2, flip, {Program.Cfg.SwapBuffers} buffers, latency {Program.Cfg.MaxLatency}, waitable={(_laneWaitable != IntPtr.Zero)}): {w}x{h}");
+                _lane.Device);
+            Log.W($"Lane swapchain created (own device, flip, {Program.Cfg.SwapBuffers} buffers, latency {Program.Cfg.MaxLatency}, waitable={(_laneWaitable != IntPtr.Zero)}): {w}x{h}");
             if (_laneWaitable != IntPtr.Zero)
                 Native.WaitForSingleObject(_laneWaitable, 1000);
             // Publish LAST: the present thread polls _laneSwap and uses
             // _laneVb - never publish a swapchain whose VB does not exist.
-            _laneVb = CanvasBlit.LaneCreateVb(ComputeCanvasVerts());
+            _laneVb = CanvasBlit.LaneCreateVb(_lane, SliceActive ? FullscreenQuad : ComputeCanvasVerts());
             _laneSwap = newLaneSwap;
         }
         else if (_laneBuiltW != w || _laneBuiltH != h)
@@ -367,7 +431,7 @@ internal partial class RenderWindow
                 DXGI.SwapChainFlags.AllowTearing | DXGI.SwapChainFlags.FrameLatencyWaitableObject);
             Log.W($"Lane swapchain resized: {w}x{h}");
             _laneVb?.Dispose();
-            _laneVb = CanvasBlit.LaneCreateVb(ComputeCanvasVerts());
+            _laneVb = CanvasBlit.LaneCreateVb(_lane, SliceActive ? FullscreenQuad : ComputeCanvasVerts());
         }
 
         _laneBuiltW = w;

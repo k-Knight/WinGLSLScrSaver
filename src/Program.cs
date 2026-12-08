@@ -43,12 +43,49 @@ internal partial class Program
         if (Log.Verbose) Log.W($"Log file: {Log.Path}");
         Log.W($"exe: {Environment.ProcessPath ?? AppContext.BaseDirectory}");
 
+        // PerMonitorV2 makes Screen.AllScreens report PHYSICAL pixel bounds,
+        // so mixed-DPI groups (4K @150% + 1080p @100%) get correct per-monitor
+        // slice resolutions and a uniform cover mapping. FULLSCREEN RUNS ONLY:
+        // UI modes (/p /c /e /t) keep the old system awareness - the /p mini
+        // preview is parented into another process's dialog, and a process-
+        // wide PMv2 switch makes WinForms rescale that child form (broke the
+        // preview). UI flag prefixes mirror the arg parser below; a bare
+        // shader path opens the editor, so any non-option arg is UI too.
+        static bool IsOptionArg(string s) => s.StartsWith('-') || s.StartsWith('/');
+        static bool UiModeArg(string a)
+        {
+            string l = a.Trim().ToLowerInvariant();
+            if (l.Length == 0) return false;
+            if (!IsOptionArg(l)) return true;
+            return l.StartsWith("/p") || l.StartsWith("-p") || l.StartsWith("--preview")
+                || l.StartsWith("/e") || l.StartsWith("-e") || l.StartsWith("--editor")
+                || l.StartsWith("/t") || l.StartsWith("-t") || l.StartsWith("--test")
+                || l.StartsWith("/c") || l.StartsWith("-c") || l.StartsWith("--config")
+                || l.StartsWith("/l") || l.StartsWith("-l") || l.StartsWith("--settings");
+        }
+        bool uiMode = args.Any(UiModeArg);
         try
         {
-            Native.SetProcessDPIAware();
-            Log.W("SetProcessDPIAware OK");
+            if (uiMode)
+                Log.W("UI mode (/p /c /e /t) - keeping system DPI awareness (PMv2 rescaled the mini preview)");
+            else if (Native.SetProcessDpiAwarenessContext(Native.DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) != IntPtr.Zero)
+                Log.W("DPI awareness: PerMonitorV2");
+            else
+                throw new InvalidOperationException("call returned null");
         }
-        catch (Exception ex) { Log.Ex("SetProcessDPIAware", ex); }
+        catch (Exception ex)
+        {
+            if (!uiMode)
+            {
+                Log.W($"PerMonitorV2 unavailable ({ex.Message}) - falling back");
+                try
+                {
+                    Native.SetProcessDPIAware();
+                    Log.W("SetProcessDPIAware OK");
+                }
+                catch (Exception ex2) { Log.Ex("SetProcessDPIAware", ex2); }
+            }
+        }
 
         Application.EnableVisualStyles();
         Application.SetCompatibleTextRenderingDefault(false);
@@ -362,6 +399,9 @@ void main()
                 windows.Add(win);
             }
         }
+        // Per-monitor slice layout (normal runs): res_mult scales the largest
+        // monitor, smaller monitors render at up to their native resolution.
+        RenderWindow.AssignSliceLayout(windows, Cfg.ResMult);
         Log.W($"Windows created: {windows.Count}");
         return windows;
     }
@@ -557,3 +597,4 @@ void main()
         Environment.Exit(0);
     }
 }
+

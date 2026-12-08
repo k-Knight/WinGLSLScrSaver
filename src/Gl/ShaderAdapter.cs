@@ -14,6 +14,20 @@ void main()
     gl_Position = vec4(aPosition, 0.0, 1.0);
 }";
 
+    // Per-monitor slice rendering: the main quad derives fragTexCoord from
+    // clip position, which can only span the full frame. Slice quads carry
+    // the monitor's uv window of the master frame in the attribute instead
+    // (positions stay fullscreen so the slice RT fills edge to edge).
+    public const string SliceVertexShader = @"
+#version 450
+layout (location = 0) in vec4 aPosUv; // xy = clip position, zw = uv window
+layout (location = 0) out vec2 fragTexCoord;
+void main()
+{
+    fragTexCoord = aPosUv.zw;
+    gl_Position = vec4(aPosUv.xy, 0.0, 1.0);
+}";
+
     public const string FragmentHeader = @"
 #version 450
 layout (location = 0) in vec2 fragTexCoord;
@@ -155,3 +169,4 @@ void main()
     public static string ComposeFragment(string userSrc) =>
         FragmentHeader + TextureDeclarations(AllSamplerNames(userSrc)) + Adapt(userSrc);
 }
+

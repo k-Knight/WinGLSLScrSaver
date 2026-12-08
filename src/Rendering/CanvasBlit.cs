@@ -106,10 +106,22 @@ SamplerState sLin : register(s0);
 SamplerState sPnt : register(s1);
 float4 PS(VO i) : SV_Target
 {{
-    float4 lin = uTexLinear.Sample(sLin, i.uv);
-    float4 nn  = uTexPoint.Sample(sPnt, i.uv);
-    return lerp(nn, lin, {blend.ToString("0.0###", CultureInfo.InvariantCulture)});
+{PsBody(blend)}
 }}";
+
+    // One texture fetch when the blend is pinned to an endpoint, two + lerp
+    // only in the mixed case - saves half the blit bandwidth per monitor at
+    // scale_blend 0 or 1 (the compiler cannot prove the other fetch dead).
+    private static string PsBody(float blend)
+    {
+        if (blend >= 1f)
+            return "    return uTexLinear.Sample(sLin, i.uv);";
+        if (blend <= 0f)
+            return "    return uTexPoint.Sample(sPnt, i.uv);";
+        return "    float4 lin = uTexLinear.Sample(sLin, i.uv);\n" +
+               "    float4 nn  = uTexPoint.Sample(sPnt, i.uv);\n" +
+               "    return lerp(nn, lin, " + blend.ToString("0.0###", CultureInfo.InvariantCulture) + ");";
+    }
 
     // One-time setup on the owner window's device: pull the raw D3D11 device
     // and context out of the Pie wrapper, wrap the canvas texture, compile
@@ -244,4 +256,90 @@ float4 PS(VO i) : SV_Target
     {
         return _dev.CreateBuffer(Array.ConvertAll(verts, v => v.Data), D3D.BindFlags.VertexBuffer);
     }
+
+    // ---- Per-monitor slice render targets (normal runs, diag 0) -----------
+    // Instead of ONE shared canvas at master x res_mult, every monitor gets
+    // its own RT at its own resolution (RenderWindow.SliceMult: res_mult
+    // scales the largest monitor, smaller ones render at up to native).
+    // Pass A renders each monitor's master-frame window into its slice; the
+    // blits stay fullscreen quads sampling that slice.
+
+    internal sealed class SliceResources
+    {
+        internal Pie.Texture PieTex;              // Pass A target (owner device)
+        internal Pie.Framebuffer Fb;
+        internal Pie.GraphicsBuffer QuadVb;       // fullscreen pos + uv window
+        internal D3D.ID3D11Texture2D RawTex;
+        internal D3D.ID3D11ShaderResourceView Srv;
+        internal D3D.ID3D11Texture2D SharedTex;   // lane crossing, per window
+        internal KeyedMutexRaw OwnerMutex;
+        internal bool Dirty;                      // Pass A content not yet copied
+    }
+
+    private static readonly Dictionary<RenderWindow, SliceResources> _slices = new();
+    private static bool _slicesReady;
+
+    internal static bool SlicesReady => _slicesReady;
+
+    // Owner's InitGraphics calls this after EnsureShared (needs _dev).
+    // Any failure falls back to the legacy shared-canvas path.
+    internal static void EnsureSlices(RenderWindow owner)
+    {
+        if (_slicesReady) return;
+        try
+        {
+            Pie.GraphicsDevice dev = (Pie.GraphicsDevice) owner.PieDevice;
+            foreach (RenderWindow w in RenderWindow.SliceGroup)
+            {
+                Size size = w.SliceSize; // local: CS1690 on struct member access
+                if (w.SliceEmpty || size.Width <= 0 || size.Height <= 0)
+                    continue;
+                var s = new SliceResources();
+                s.PieTex = dev.CreateTexture(Pie.TextureDescription.Texture2D(
+                    size.Width, size.Height, Pie.Format.R8G8B8A8_UNorm,
+                    1, 1, Pie.TextureUsage.Framebuffer | Pie.TextureUsage.ShaderResource));
+                s.Fb = dev.CreateFramebuffer(new Pie.FramebufferAttachment(s.PieTex));
+                s.QuadVb = dev.CreateBuffer(Pie.BufferType.VertexBuffer, w.SliceQuad());
+                s.RawTex = (D3D.ID3D11Texture2D) s.PieTex.GetType()
+                    .GetField("Texture")!.GetValue(s.PieTex);
+                s.Srv = _dev.CreateShaderResourceView(s.RawTex);
+                _slices[w] = s;
+                Log.W($"Slice RT: {w.Bounds.Size} -> {size.Width}x{size.Height} (mult {w.SliceMult:0.###})");
+            }
+            _slicesReady = true;
+            Log.W($"CanvasBlit slices ready: {_slices.Count} per-monitor RTs");
+        }
+        catch (Exception ex)
+        {
+            Log.Ex("EnsureSlices", ex);
+            CleanupSlices();
+            owner.DisableSlices();
+        }
+    }
+
+    internal static SliceResources SliceOf(RenderWindow w)
+        => _slices.TryGetValue(w, out SliceResources s) ? s : null;
+
+    internal static Pie.Texture SlicePieTex(RenderWindow w) => SliceOf(w)?.PieTex;
+
+    // Pass A produced fresh content for this window's slice.
+    internal static void MarkSliceDirty(RenderWindow w)
+    {
+        if (_slices.TryGetValue(w, out SliceResources s) && s != null) s.Dirty = true;
+    }
+
+    private static void CleanupSlices()
+    {
+        foreach (SliceResources s in _slices.Values)
+        {
+            try { s.QuadVb?.Dispose(); } catch { }
+            try { s.Fb?.Dispose(); } catch { }
+            try { s.Srv?.Dispose(); } catch { }
+            try { s.SharedTex?.Dispose(); } catch { }
+            try { s.OwnerMutex?.Dispose(); } catch { }
+        }
+        _slices.Clear();
+        _slicesReady = false;
+    }
 }
+

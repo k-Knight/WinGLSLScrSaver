@@ -124,6 +124,12 @@ internal partial class Program
             float t = (float) sw.Elapsed.TotalSeconds;
             double f0 = sw.Elapsed.TotalMilliseconds;
             preMsSum += f0 - pre0;
+            // Pass A gating: render the canvas only when at least one window
+            // is due to present this tick. Between due ticks the canvas keeps
+            // its last content (presents are gated per monitor anyway), so
+            // an fps cap above the display rate no longer burns GPU on
+            // frames nobody will show.
+            RenderWindow.PassADue = !canvasMode || windows.Any(w => w.PresentDue(t));
             foreach (var w in windows)
                 w.Render(t);
             // Present phase: canvas runs AND preview present here, AFTER all
@@ -261,3 +267,4 @@ internal partial class Program
     }
 
 }
+

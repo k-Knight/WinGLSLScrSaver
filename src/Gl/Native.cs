@@ -9,6 +9,14 @@ internal static class Native
 
     [DllImport("user32.dll")] internal static extern bool SetProcessDPIAware();
 
+    // Per-monitor-v2 DPI awareness (Win10 1703+): monitor bounds then report
+    // PHYSICAL pixels, so mixed-DPI groups get correct per-monitor slice
+    // resolutions. Returns the previous context, IntPtr.Zero on failure.
+    [DllImport("user32.dll")]
+    internal static extern IntPtr SetProcessDpiAwarenessContext(IntPtr value);
+
+    internal static readonly IntPtr DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = new IntPtr(-4);
+
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Ansi)]
     internal struct DEVMODE
     {
@@ -130,3 +138,4 @@ internal static class Native
         CloseHandle(timer);
     }
 }
+

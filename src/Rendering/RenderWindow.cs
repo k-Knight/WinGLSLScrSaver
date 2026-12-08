@@ -27,6 +27,8 @@ internal partial class RenderWindow : Form
     private GraphicsDevice _device;
     private Shader _mainShader;
     private Shader _blitShader;
+    private Shader _mainSliceShader;        // slice mode: main frag + attribute-uv VS
+    private InputLayout _sliceLayout;
     private InputLayout _mainLayout;
     private InputLayout _blitLayout;
     private DepthStencilState _depthDisabled;
@@ -75,9 +77,9 @@ internal partial class RenderWindow : Form
     };
     private static readonly uint[] QuadIndices = { 0u, 1u, 3u, 1u, 2u, 3u };
 
-    // Fullscreen blit quad (TR, BR, BL, TL) - shared by diag 1/4/6 and the
-    // scaled path.
-    private static readonly VPosUv[] FullscreenQuad = new VPosUv[]
+    // Fullscreen blit quad (TR, BR, BL, TL) - shared by diag 1/4/6, the
+    // scaled path and the slice-mode blits (all sample fullscreen).
+    internal static readonly VPosUv[] FullscreenQuad = new VPosUv[]
     {
         new(new Vector2( 1f,  1f), new Vector2(1f, 0f)), // top-right
         new(new Vector2( 1f, -1f), new Vector2(1f, 1f)), // bottom-right
@@ -181,15 +183,19 @@ internal partial class RenderWindow : Form
         _device.UpdateBuffer(_uniform, 0, _stUniformData);
     }
 
-    // ---- Present lane (present_lanes=2): swapchain on a second D3D11
-    // device; the canvas crosses devices via a keyed-mutex shared texture.
+    // ---- Present lane (present_lanes=2): swapchain on the window's OWN
+    // D3D11 device; the canvas crosses devices via a keyed-mutex shared
+    // texture. Per-window devices = presents run in parallel (they serialize
+    // at DWM composition granularity on a shared device).
     internal bool UseLane;
     private DXGI.IDXGISwapChain1 _laneSwap;
     private IntPtr _laneWaitable;
     private D3D.ID3D11Buffer _laneVb;
     private int _laneBuiltW, _laneBuiltH;
+    private CanvasBlit.LaneContext _lane;
     internal DXGI.IDXGISwapChain1 LaneSwap => _laneSwap;
     internal D3D.ID3D11Buffer LaneVb => _laneVb;
+    internal CanvasBlit.LaneContext Lane => _lane;
 
     internal void StartPresentThread()
     {
@@ -392,6 +398,22 @@ internal partial class RenderWindow : Form
             _mainLayout = _device.CreateInputLayout(
                 new InputLayoutDescription(Format.R32G32_Float, 0, 0, InputType.PerVertex));
 
+            // Per-monitor slices: same fragment shader, but the vertex shader
+            // takes uv from the attribute (the main quad derives uv from clip
+            // position - useless for rendering a sub-window of the frame).
+            if (SliceActive)
+            {
+                _mainSliceShader = _device.CreateShader(new[]
+                {
+                    new ShaderAttachment(ShaderStage.Vertex, ShaderAdapter.SliceVertexShader),
+                    Program.FragmentSpirv != null
+                        ? new ShaderAttachment(ShaderStage.Fragment, Program.FragmentSpirv, "main")
+                        : new ShaderAttachment(ShaderStage.Fragment, fragmentShader),
+                });
+                _sliceLayout = _device.CreateInputLayout(
+                    new InputLayoutDescription(Format.R32G32B32A32_Float, 0, 0, InputType.PerVertex));
+            }
+
             const string BlitVertex = @"
 #version 450
 layout (location = 0) in vec4 aPosUv; // xy = clip position, zw = uv
@@ -404,7 +426,15 @@ void main()
 
             // Blend baked into the source (a spec constant would not survive
             // shaderc -> SPIRV-Cross -> HLSL); "0.0###" because GLSL forbids
-            // a bare "0f"/"1f" literal.
+            // a bare "0f"/"1f" literal. Endpoint blends do a single texture
+            // fetch - the compiler cannot prove the other one dead.
+            string blitMain = _scaleBlend >= 1f
+                ? "    oColor = texture(uTexLinear, vUv);"
+                : _scaleBlend <= 0f
+                ? "    oColor = texture(uTexPoint, vUv);"
+                : @"    vec4 lin = texture(uTexLinear, vUv);
+    vec4 nn  = texture(uTexPoint, vUv);
+    oColor = mix(nn, lin, " + _scaleBlend.ToString("0.0###", System.Globalization.CultureInfo.InvariantCulture) + @"f);";
             string BlitFragment = $@"
 #version 450
 layout (location = 0) in vec2 vUv;
@@ -413,9 +443,7 @@ layout (binding = 0) uniform sampler2D uTexLinear;  // bilinear filtered
 layout (binding = 1) uniform sampler2D uTexPoint;   // nearest neighbour
 void main()
 {{
-    vec4 lin = texture(uTexLinear, vUv);
-    vec4 nn  = texture(uTexPoint, vUv);
-    oColor = mix(nn, lin, {_scaleBlend.ToString("0.0###", System.Globalization.CultureInfo.InvariantCulture)}f);
+{blitMain}
 }}";
 
             const string GradientBlitFragment = @"
@@ -450,7 +478,8 @@ void main()
                 // Normal runs: this window's canvas-slice quad; diag: the
                 // fullscreen letterbox quad.
                 _blitVb = _device.CreateBuffer(BufferType.VertexBuffer,
-                    Program.CanvasPipeline ? ComputeCanvasVerts() : ComputeBlitVerts());
+                    SliceActive ? FullscreenQuad
+                    : Program.CanvasPipeline ? ComputeCanvasVerts() : ComputeBlitVerts());
                 _blitVbStatic = _device.CreateBuffer(BufferType.VertexBuffer, FullscreenQuad);
 
                 // diag 5/6 need the master-size RT for readbacks; a normal
@@ -478,7 +507,13 @@ void main()
             }
 
             if (Program.CanvasPipeline && IsCanvasOwner)
+            {
                 CanvasBlit.EnsureShared(this);
+                // Per-monitor slice RTs; any failure falls back to the legacy
+                // shared-canvas path for this run.
+                if (SliceActive)
+                    CanvasBlit.EnsureSlices(this);
+            }
 
             Log.W("InitGraphics: all GPU resources created OK");
 
@@ -529,6 +564,7 @@ void main()
             _blitVb?.Dispose(); _blitVbStatic?.Dispose(); _blitQuadStatic?.Dispose();
             _rawSwap?.Dispose(); _rawVb?.Dispose();
             _laneSwap?.Dispose(); _laneVb?.Dispose(); _laneWaitable = IntPtr.Zero;
+            _lane?.Dispose(); _lane = null;
             _quadVb?.Dispose(); _indexBuffer?.Dispose(); _uniform?.Dispose();
             _mainLayout?.Dispose(); _blitLayout?.Dispose();
             _mainShader?.Dispose(); _blitShader?.Dispose(); _depthDisabled?.Dispose();
@@ -895,7 +931,8 @@ void main()
             {
                 _blitVb.Dispose();
                 _blitVb = _device.CreateBuffer(BufferType.VertexBuffer,
-                    Program.CanvasPipeline ? ComputeCanvasVerts() : ComputeBlitVerts());
+                    SliceActive ? FullscreenQuad
+                    : Program.CanvasPipeline ? ComputeCanvasVerts() : ComputeBlitVerts());
                 Log.W($"OnResize: blit VB rebuilt for {ClientSize.Width}x{ClientSize.Height}");
             }
             // Scaled path only: rebuild the RT; the shared canvas RT must
@@ -950,7 +987,8 @@ void main()
             {
                 _blitVb.Dispose();
                 _blitVb = _device.CreateBuffer(BufferType.VertexBuffer,
-                    Program.CanvasPipeline ? ComputeCanvasVerts() : ComputeBlitVerts());
+                    SliceActive ? FullscreenQuad
+                    : Program.CanvasPipeline ? ComputeCanvasVerts() : ComputeBlitVerts());
             }
             // Scaled path only: rebuild the RT; the shared canvas RT must
             // NOT follow resizes.
@@ -974,4 +1012,104 @@ void main()
         catch (Exception ex) { Log.Ex("OnResize/editor", ex); }
         finally { _editorResizeActive = false; }
     }
+
+    // ---- Per-monitor slice layout (normal runs, diag 0) --------------------
+    // res_mult scales the LARGEST monitor; every smaller monitor renders at
+    // up to its native resolution and never supersamples:
+    //   mult_i = min(1, resMult * maxMonitorPx / monitorPx_i)
+    // A 4K + 1080p group at 50% renders the 4K slice at half resolution and
+    // the 1080p slice natively - the low-res monitor has no scaling up to
+    // do, the high-res monitor absorbs the whole downscale. Each monitor
+    // gets its own slice RT holding its window of the covered master frame
+    // (same cover logic as ComputeCanvasVerts), so content stays continuous
+    // across monitors at unchanged scale - only per-monitor sharpness
+    // differs.
+    internal bool SliceReady;               // layout assigned (normal runs only)
+    internal float SliceMult = 1f;          // this monitor's render multiplier
+    internal Size SliceSize;                // slice RT size (px)
+    internal Vector2 SliceUv0, SliceUv1;    // this monitor's window into the master frame
+
+    private static IReadOnlyList<RenderWindow> _sliceGroup;
+
+    // All windows of the current run once AssignSliceLayout ran; null for
+    // preview/editor and diag modes (legacy paths).
+    internal static IReadOnlyList<RenderWindow> SliceGroup => _sliceGroup;
+
+    // Slice mode for this window: layout assigned, not a preview, diag 0.
+    internal bool SliceActive => SliceReady && !IsPreview && Program.DiagMode == 0;
+
+    // Called from CreateWindows after all normal-run windows exist.
+    internal static void AssignSliceLayout(List<RenderWindow> windows, float resMult)
+    {
+        double maxPx = 0;
+        foreach (var w in windows)
+            maxPx = Math.Max(maxPx, (double) w.Bounds.Width * w.Bounds.Height);
+        foreach (var w in windows)
+        {
+            double px = (double) w.Bounds.Width * w.Bounds.Height;
+            w.SliceMult = maxPx > 0 ? Math.Clamp((float) (resMult * maxPx / px), 0f, 1f) : resMult;
+            w.SliceSize = new Size(
+                Math.Max(1, (int) Math.Round(w.Bounds.Width * w.SliceMult)),
+                Math.Max(1, (int) Math.Round(w.Bounds.Height * w.SliceMult)));
+            w.ComputeSliceWindow();
+            w.SliceReady = true;
+            // Locals: CS1690 fires on struct member access through the form.
+            Size size = w.SliceSize;
+            Vector2 uv0 = w.SliceUv0, uv1 = w.SliceUv1;
+            Log.W($"Slice layout: bounds={w.Bounds} mult={w.SliceMult:0.###} " +
+                  $"slice={size.Width}x{size.Height} " +
+                  $"uv=[{uv0.X:0.###},{uv0.Y:0.###}]-[{uv1.X:0.###},{uv1.Y:0.###}] " +
+                  $"empty={w._sliceEmpty}");
+        }
+        _sliceGroup = windows;
+    }
+
+    // This monitor's uv window of the covered master frame (same cover
+    // math as ComputeCanvasVerts).
+    private void ComputeSliceWindow()
+    {
+        float bw = Bounds.Width, bh = Bounds.Height;
+        float gw = _groupBbox.Width, gh = _groupBbox.Height;
+        float scale = Math.Max(gw / _master.Width, gh / _master.Height); // cover
+        float dw = _master.Width * scale, dh = _master.Height * scale;
+        float ox = (gw - dw) / 2f, oy = (gh - dh) / 2f;
+        float mx = _offsetInGroup.X, my = _offsetInGroup.Y;
+
+        float ix0 = Math.Max(ox, mx), iy0 = Math.Max(oy, my);
+        float ix1 = Math.Min(ox + dw, mx + bw), iy1 = Math.Min(oy + dh, my + bh);
+        if (!(ix0 < ix1 && iy0 < iy1))
+        {
+            _sliceEmpty = true;
+            SliceUv0 = SliceUv1 = Vector2.Zero;
+            return;
+        }
+        _sliceEmpty = false;
+        SliceUv0 = new Vector2((ix0 - ox) / dw, (iy0 - oy) / dh);
+        SliceUv1 = new Vector2((ix1 - ox) / dw, (iy1 - oy) / dh);
+    }
+
+    // Pass A quad: fullscreen clip positions, uv = the monitor's master-
+    // frame window (SliceVertexShader takes uv from the attribute).
+    internal VPosUv[] SliceQuad() => new VPosUv[]
+    {
+        new(new Vector2( 1f,  1f), new Vector2(SliceUv1.X, SliceUv0.Y)), // top-right
+        new(new Vector2( 1f, -1f), new Vector2(SliceUv1.X, SliceUv1.Y)), // bottom-right
+        new(new Vector2(-1f, -1f), new Vector2(SliceUv0.X, SliceUv1.Y)), // bottom-left
+        new(new Vector2(-1f,  1f), new Vector2(SliceUv0.X, SliceUv0.Y)), // top-left
+    };
+
+    // Slice setup failed - fall back to the legacy shared-canvas path for
+    // this run (Pass A renders into _rt again, Pass B blits canvas slices).
+    internal void DisableSlices()
+    {
+        SliceReady = false;
+        try
+        {
+            _blitVb?.Dispose();
+            _blitVb = _device.CreateBuffer(BufferType.VertexBuffer, ComputeCanvasVerts());
+            Log.W("Slice mode disabled - falling back to the shared canvas");
+        }
+        catch (Exception ex) { Log.Ex("DisableSlices", ex); }
+    }
 }
+

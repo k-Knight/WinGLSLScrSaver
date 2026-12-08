@@ -15,7 +15,9 @@ internal static class Settings
 // Persisted settings. config.txt is key=value lines:
 //   folder=...          shader folder (empty = not configured)
 //   fps_cap=120         render loop FPS cap; 0 = auto (fastest display's refresh)
-//   res_mult=1.0        render resolution multiplier 0.05..1.0 (<1 = render small, upscale)
+//   res_mult=1.0        render resolution multiplier 0.05..1.0 (<1 = render small,
+//                       upscale; per monitor: scales the LARGEST monitor, smaller
+//                       ones render at up to their native resolution)
 //   scale_blend=0.5     upscale interpolation 0 = nearest, 1 = bilinear
 //   show_fps=1          per-window fps overlay (counts frames actually displayed)
 //   tear_fix_child=0    invisible child window tearing fix (only when show_fps off);
@@ -181,3 +183,4 @@ internal sealed class AppSettings
         catch { /* best effort */ }
     }
 }
+
